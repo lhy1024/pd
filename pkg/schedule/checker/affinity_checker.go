@@ -61,6 +61,7 @@ type AffinityChecker struct {
 	affinityManager  *affinity.Manager
 	conf             config.CheckerConfigProvider
 	recentMergeCache *cache.TTLUint64
+	balancer         *affinityBalancer
 
 	// splitMu protects split attempts, reservations, and the FIFO wait queue.
 	splitMu syncutil.Mutex
@@ -78,7 +79,7 @@ type AffinityChecker struct {
 
 // NewAffinityChecker create an affinity checker.
 func NewAffinityChecker(ctx context.Context, cluster sche.CheckerCluster, conf config.CheckerConfigProvider) *AffinityChecker {
-	return &AffinityChecker{
+	c := &AffinityChecker{
 		cluster:           cluster,
 		ruleManager:       cluster.GetRuleManager(),
 		affinityManager:   cluster.GetAffinityManager(),
@@ -91,6 +92,19 @@ func NewAffinityChecker(ctx context.Context, cluster sche.CheckerCluster, conf c
 		maxSplitAttempts:  affinitySplitMaxAttempts,
 		maxSplitWaitQueue: affinitySplitMaxAttempts,
 		startTime:         time.Now(),
+	}
+	if c.affinityManager != nil {
+		c.balancer = newAffinityBalancer(c)
+	}
+	return c
+}
+
+// RunBalancer balances the targets of partition tables until ctx is done. The
+// coordinator runs it with its other background jobs, so that stopping the
+// coordinator waits for it.
+func (c *AffinityChecker) RunBalancer(ctx context.Context) {
+	if c.balancer != nil {
+		c.balancer.run(ctx)
 	}
 }
 
@@ -242,6 +256,12 @@ func (c *AffinityChecker) Check(region *core.RegionInfo) []*operator.Operator {
 		return nil
 	}
 
+	// Once a group is stable, register its table with the balancer, which plans
+	// the targets of the whole table in the background.
+	if !group.BalancePolicy.IsFixed() && group.Phase == affinity.PhaseStable {
+		c.balancer.enqueue(group.ID)
+	}
+
 	// For a Region already in affinity, try to merge it with neighboring affinity Regions.
 	if isAffinity {
 		c.clearCompletedSplitAttempt(region, current)
@@ -387,7 +407,7 @@ func (c *AffinityChecker) affinityTargetStoreStatus(region *core.RegionInfo, gro
 	status := balanceAllowed
 	rejectedSpecialUse := false
 	check := func(id uint64, leader, source bool) {
-		actionStatus, specialUse := c.affinityStoreActionStatus(id, leader, source)
+		actionStatus, specialUse := c.affinityStoreActionStatus(id, leader, source, false)
 		status = max(status, actionStatus)
 		rejectedSpecialUse = rejectedSpecialUse || specialUse
 	}
