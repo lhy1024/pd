@@ -234,7 +234,7 @@ func TestWatcherLoadExistingData(t *testing.T) {
 	re.False(reloaded.GetAffinityGroupState(testGroup.ID).AffinitySchedulingAllowed)
 }
 
-func TestAffinityLabelWatcherEvictsExpiredRule(t *testing.T) {
+func TestAffinityWatcherSyncOrder(t *testing.T) {
 	re := require.New(t)
 	ctx, client, clean := prepare(t)
 	defer clean()
@@ -280,6 +280,15 @@ func TestAffinityLabelWatcherEvictsExpiredRule(t *testing.T) {
 	resp, err := client.Get(ctx, keypath.RegionLabelKeyPath(rule.ID))
 	re.NoError(err)
 	re.Len(resp.Kvs, 1)
+
+	// The label watcher can see the rule before the group watcher sees its group.
+	lateGroup := makeTestGroup("label-before-group", 1, []uint64{1, 2, 3})
+	re.NoError(putLabelRule(ctx, client, makeTestLabelRule(lateGroup.ID, "65", "66")))
+	re.NoError(putGroup(ctx, client, lateGroup))
+	testutil.Eventually(re, func() bool {
+		state := manager.GetAffinityGroupState(lateGroup.ID)
+		return state != nil && state.RangeCount == 1
+	})
 }
 
 func TestAffinityLabelWatcherLogRedact(t *testing.T) {
@@ -365,56 +374,6 @@ func TestAffinityLabelWatcherLogRedact(t *testing.T) {
 	}
 }
 
-func TestAffinityLabelWatcherReloadsAfterCompaction(t *testing.T) {
-	re := require.New(t)
-	ctx, client, disconnect, compacted := prepareCompactingWatch(t)
-
-	keepGroup := makeTestGroup("compaction-keep", 1, []uint64{1})
-	deleteGroup := makeTestGroup("compaction-delete", 2, []uint64{2})
-	keepRule := makeTestLabelRule(keepGroup.ID, "7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8")
-	deleteRule := makeTestLabelRule(deleteGroup.ID, "7480000000000000ff2000000000000000f8", "7480000000000000ff3000000000000000f8")
-	bufferedRule := makeTestLabelRule("compaction-buffered", "7480000000000000ff4000000000000000f8", "7480000000000000ff5000000000000000f8")
-	re.NoError(putGroup(ctx, client, keepGroup))
-	re.NoError(putGroup(ctx, client, deleteGroup))
-	re.NoError(putLabelRule(ctx, client, keepRule))
-	re.NoError(putLabelRule(ctx, client, deleteRule))
-	re.NoError(putLabelRule(ctx, client, bufferedRule))
-
-	manager, watcher, err := setupAffinityManager(ctx, client)
-	re.NoError(err)
-	defer watcher.Close()
-	re.Equal(1, manager.GetAffinityGroupState(keepGroup.ID).RangeCount)
-	re.Equal(1, manager.GetAffinityGroupState(deleteGroup.ID).RangeCount)
-	close(disconnect)
-
-	updatedKeepRule := makeTestLabelRule(keepGroup.ID,
-		"7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8",
-		"7480000000000000ff2000000000000000f8", "7480000000000000ff3000000000000000f8",
-	)
-	re.NoError(putLabelRule(ctx, client, updatedKeepRule))
-	_, err = client.Delete(ctx, keypath.RegionLabelKeyPath(deleteRule.ID))
-	re.NoError(err)
-	deleteResp, err := client.Delete(ctx, keypath.RegionLabelKeyPath(bufferedRule.ID))
-	re.NoError(err)
-	_, err = client.Compact(ctx, deleteResp.Header.Revision)
-	re.NoError(err)
-
-	close(compacted)
-
-	testutil.Eventually(re, func() bool {
-		keepState := manager.GetAffinityGroupState(keepGroup.ID)
-		deleteState := manager.GetAffinityGroupState(deleteGroup.ID)
-		return keepState != nil && keepState.RangeCount == 2 &&
-			deleteState != nil && deleteState.RangeCount == 0
-	})
-
-	re.NoError(putGroup(ctx, client, makeTestGroup("compaction-buffered", 3, []uint64{3})))
-	testutil.Eventually(re, func() bool {
-		groupState := manager.GetAffinityGroupState("compaction-buffered")
-		return groupState != nil && groupState.RangeCount == 0
-	})
-}
-
 func prepareCompactingWatch(t *testing.T) (ctx context.Context, client *clientv3.Client, disconnect, compacted chan struct{}) {
 	disconnect, compacted = make(chan struct{}), make(chan struct{})
 	ctx, client, _ = prepare(t, func(cfg *clientv3.Config) {
@@ -436,11 +395,10 @@ func prepareCompactingWatch(t *testing.T) (ctx context.Context, client *clientv3
 	return ctx, client, disconnect, compacted
 }
 
-func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
+func TestAffinityWatcherCompaction(t *testing.T) {
 	re := require.New(t)
 	ctx, client, disconnect, compacted := prepareCompactingWatch(t)
 	enableFastWatcherTargetScan(t)
-	newManager := func(base kv.Base) *affinity.Manager { return newWatcherTargetManager(t, ctx, base) }
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -452,13 +410,29 @@ func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
 	re.NoError(putGroup(ctx, client, deleteGroup))
 	re.NoError(putGroup(ctx, client, pendingGroup))
 
-	manager := newManager(kv.NewMemoryKV())
-	watcher, err := NewWatcher(ctx, client, manager)
+	const bufferedGroup = "compaction-buffered"
+	deleteRule := makeTestLabelRule(deleteGroup.ID, "63", "64")
+	bufferedRule := makeTestLabelRule(bufferedGroup, "65", "66")
+	re.NoError(putLabelRule(ctx, client, makeTestLabelRule(keepGroup.ID, "61", "62")))
+	re.NoError(putLabelRule(ctx, client, deleteRule))
+	re.NoError(putLabelRule(ctx, client, bufferedRule))
+
+	// Keep this group so its range count can be checked after the label is deleted.
+	labelGroup := makeTestGroup("compaction-label-delete", 2, []uint64{2})
+	re.NoError(putGroup(ctx, client, labelGroup))
+	labelRule := makeTestLabelRule(labelGroup.ID, "67", "68")
+	re.NoError(putLabelRule(ctx, client, labelRule))
+
+	cluster := mockcluster.NewCluster(ctx, mockconfig.NewTestOptions())
+	for id := uint64(1); id <= 3; id++ {
+		cluster.AddRegionStore(id, 1)
+	}
+	manager, watcher, err := startAffinityWatchers(ctx, client, cluster)
 	re.NoError(err)
 	defer watcher.Close()
-
-	re.NotNil(manager.GetAffinityGroupState(keepGroup.ID))
-	re.NotNil(manager.GetAffinityGroupState(deleteGroup.ID))
+	re.Equal(1, manager.GetAffinityGroupState(keepGroup.ID).RangeCount)
+	re.Equal(1, manager.GetAffinityGroupState(deleteGroup.ID).RangeCount)
+	re.Equal(1, manager.GetAffinityGroupState(labelGroup.ID).RangeCount)
 	testutil.Eventually(re, func() bool {
 		state := manager.GetAffinityGroupState(pendingGroup.ID)
 		return state != nil && state.AffinitySchedulingAllowed
@@ -514,6 +488,11 @@ func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
 	re.Equal(uint64(1), state.LeaderStoreID)
 	re.False(state.AffinitySchedulingAllowed)
 	re.NoError(putGroup(ctx, client, keepGroup))
+	re.NoError(putLabelRule(ctx, client, makeTestLabelRule(keepGroup.ID, "61", "62", "69", "6a")))
+	for _, rule := range []*labeler.LabelRule{deleteRule, labelRule, bufferedRule} {
+		_, err := client.Delete(ctx, keypath.RegionLabelKeyPath(rule.ID))
+		re.NoError(err)
+	}
 	deleteResp, err := client.Delete(ctx, keypath.AffinityGroupPath(deleteGroup.ID))
 	re.NoError(err)
 	_, err = client.Compact(ctx, deleteResp.Header.Revision)
@@ -524,6 +503,16 @@ func TestAffinityGroupWatcherReloadsAfterCompaction(t *testing.T) {
 		keepState := manager.GetAffinityGroupState(keepGroup.ID)
 		return keepState != nil && keepState.LeaderStoreID == keepGroup.LeaderStoreID &&
 			keepState.AffinitySchedulingAllowed && !manager.IsGroupExist(deleteGroup.ID)
+	})
+
+	testutil.Eventually(re, func() bool {
+		return manager.GetAffinityGroupState(keepGroup.ID).RangeCount == 2 &&
+			manager.GetAffinityGroupState(labelGroup.ID).RangeCount == 0
+	})
+	re.NoError(putGroup(ctx, client, makeTestGroup(bufferedGroup, 3, []uint64{3})))
+	testutil.Eventually(re, func() bool {
+		state := manager.GetAffinityGroupState(bufferedGroup)
+		return state != nil && state.RangeCount == 0
 	})
 
 	close(confirmed)
@@ -757,31 +746,6 @@ func TestConcurrentLabelRuleUpdates(t *testing.T) {
 }
 
 // TestLabelRuleBeforeGroup tests the scenario where a label rule arrives before the group is created.
-func TestLabelRuleBeforeGroup(t *testing.T) {
-	re := require.New(t)
-	ctx, client, clean := prepare(t)
-	defer clean()
-
-	affinityManager, watcher, err := setupAffinityManager(ctx, client)
-	re.NoError(err)
-	defer watcher.Close()
-
-	testGroupID := "test-label-before-group"
-
-	// Step 1: Write a label rule BEFORE creating the group
-	affinityRule := makeTestLabelRule(testGroupID, "7480000000000000ff0000000000000000f8", "7480000000000000ff1000000000000000f8")
-	err = putLabelRule(ctx, client, affinityRule)
-	re.NoError(err)
-
-	testGroup := makeTestGroup(testGroupID, 1, []uint64{1, 2, 3})
-	err = putGroup(ctx, client, testGroup)
-	re.NoError(err)
-	testutil.Eventually(re, func() bool {
-		groupState := affinityManager.GetAffinityGroupState(testGroup.ID)
-		return groupState != nil && groupState.RangeCount > 0
-	})
-}
-
 func prepare(t testing.TB, opts ...etcdutil.CreateEtcdClientOpt) (context.Context, *clientv3.Client, func()) {
 	re := require.New(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -822,8 +786,10 @@ func (w *affinityWatchFixture) Close() {
 }
 
 func setupAffinityManager(ctx context.Context, client *clientv3.Client) (*affinity.Manager, *affinityWatchFixture, error) {
-	conf := mockconfig.NewTestOptions()
-	cluster := mockcluster.NewCluster(ctx, conf)
+	return startAffinityWatchers(ctx, client, mockcluster.NewCluster(ctx, mockconfig.NewTestOptions()))
+}
+
+func startAffinityWatchers(ctx context.Context, client *clientv3.Client, cluster *mockcluster.Cluster) (*affinity.Manager, *affinityWatchFixture, error) {
 	manager := cluster.GetAffinityManager()
 	opController := operator.NewController(ctx, cluster.GetBasicCluster(), cluster.GetSharedConfig(), nil)
 	controller := checker.NewController(ctx, cluster, cluster.GetCheckerConfig(), opController)

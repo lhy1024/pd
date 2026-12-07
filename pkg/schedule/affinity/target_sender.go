@@ -15,6 +15,7 @@
 package affinity
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"time"
@@ -289,35 +290,40 @@ func (m *Manager) drainObservedTargets() {
 		}
 		m.metaMutex.Unlock()
 
-		response, err := m.targetWriter.WriteGroupTargets(m.ctx, targets)
-		notReady := errors.Is(err, ErrTargetWriterNotReady)
-
-		m.metaMutex.Lock()
-		finish := time.Now()
-		m.Lock()
-		m.finishTargetProposals(batch, response, err, finish)
-		m.Unlock()
-		if err == nil {
-			m.metaMutex.Unlock()
-			skipped := 0
-			var sample string
-			for _, target := range targets {
-				id := target.Expected.ID
-				if !slices.Contains(response.WrittenGroupIDs, id) && !slices.Contains(response.PolicyMismatchGroupIDs, id) {
-					skipped++
-					if sample == "" {
-						sample = id
-					}
+		response, err := m.writeTargetProposals(m.ctx, batch, targets, len(targets), true)
+		if err != nil {
+			return
+		}
+		skipped := 0
+		var sample string
+		for _, target := range targets {
+			id := target.Expected.ID
+			if !slices.Contains(response.WrittenGroupIDs, id) && !slices.Contains(response.PolicyMismatchGroupIDs, id) {
+				skipped++
+				if sample == "" {
+					sample = id
 				}
 			}
-			if skipped > 0 && m.ctx.Err() == nil {
-				targetWriteFailureCounter.Add(float64(skipped))
-				log.Warn("skipped affinity group target writes",
-					zap.Int("skipped-count", skipped), zap.Int("group-count", len(targets)), zap.String("sample-group-id", sample))
-			}
-			continue
 		}
+		if skipped > 0 && m.ctx.Err() == nil {
+			targetWriteFailureCounter.Add(float64(skipped))
+			log.Warn("skipped affinity group target writes",
+				zap.Int("skipped-count", skipped), zap.Int("group-count", len(targets)), zap.String("sample-group-id", sample))
+		}
+	}
+}
 
+func (m *Manager) writeTargetProposals(ctx context.Context, batch []*targetProposal, targets []GroupTarget, targetCount int, draining bool) (GroupTargetsResponse, error) {
+	response, err := m.targetWriter.WriteGroupTargets(ctx, targets)
+	notReady := errors.Is(err, ErrTargetWriterNotReady)
+
+	m.metaMutex.Lock()
+	finish := time.Now()
+	m.Lock()
+	m.finishTargetProposals(batch, response, err, finish)
+	m.Unlock()
+	if draining && err != nil {
+		// Publish backoff with the proposal results before admitting new observations.
 		m.targetWriteRetryAt = finish.Add(time.Second)
 		if notReady {
 			// No request was sent, so no earlier candidate can have replaced the stored target.
@@ -332,16 +338,21 @@ func (m *Manager) drainObservedTargets() {
 		clear(m.pendingTargets)
 		m.pendingTargetIDs = nil
 		m.targetDrainRunning = false
-
-		m.metaMutex.Unlock()
-		if !notReady && m.ctx.Err() == nil {
-			if unconfirmed := len(targets) - len(response.WrittenGroupIDs) - len(response.PolicyMismatchGroupIDs); unconfirmed > 0 {
-				targetWriteFailureCounter.Add(float64(unconfirmed))
-			}
-			log.Warn("failed to write affinity group targets", zap.Int("group-count", len(targets)), zap.Error(err))
-		}
-		return
 	}
+	m.metaMutex.Unlock()
+
+	if err != nil && !notReady && ctx.Err() == nil {
+		confirmed := len(response.WrittenGroupIDs)
+		if draining {
+			confirmed += len(response.PolicyMismatchGroupIDs)
+		}
+		if unconfirmed := targetCount - confirmed; unconfirmed > 0 {
+			targetWriteFailureCounter.Add(float64(unconfirmed))
+		}
+		log.Warn("failed to write affinity group targets",
+			zap.Int("group-count", targetCount), zap.Int("written-count", len(response.WrittenGroupIDs)), zap.Error(err))
+	}
+	return response, err
 }
 
 // applyLocalObservedTarget restores availability when a healthy observation
@@ -360,7 +371,8 @@ func (m *Manager) applyLocalObservedTargetLocked(obs *observedTarget) {
 	if !obs.matches(groupInfo) || groupInfo.awaitingTarget != nil {
 		return
 	}
-	if !sameStoredGroup(&groupInfo.Group, &target.Expected) || !sameStoredGroup(&groupInfo.Group, target.result()) {
+	if !sameGroupTarget(&groupInfo.Group, &target.Expected) ||
+		normalizeBalancePolicy(groupInfo.BalancePolicy) != normalizeBalancePolicy(target.Expected.BalancePolicy) {
 		return
 	}
 	if groupInfo.IsAffinitySchedulingAllowed() {

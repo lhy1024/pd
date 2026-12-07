@@ -254,6 +254,63 @@ func TestAskBatchSplitRejectsAffinityAutoSplit(t *testing.T) {
 	re.Contains(resp.GetHeader().GetError().GetMessage(), "cannot split affinity region")
 }
 
+func TestAskBatchSplitChecksAffinityBeforeChildHeartbeat(t *testing.T) {
+	re := require.New(t)
+	svc, cluster, _ := newTestSchedulingServiceForSplit(t, false)
+	cluster.SwitchPDLeader(&splitScatterPDClient{next: 1000}, "http://pd-leader")
+	parent := newAffinitySplitTestRegion()
+	cluster.PutRegion(parent)
+	manager := cluster.GetAffinityManager()
+	groupRange := testutil.TxnKeyspaceRange([]byte("c"), []byte("y"))
+	re.NoError(manager.CreateAffinityGroups([]affinity.GroupKeyRanges{{
+		GroupID: "g1", KeyRanges: []keyutil.KeyRange{groupRange},
+	}}))
+	_, err := manager.UpdateAffinityGroupPeers("g1", 1, []uint64{1, 2, 3})
+	re.NoError(err)
+
+	retained := parent.Clone(core.WithIncVersion(), core.WithStartKey(groupRange.StartKey))
+	inside := retained.Clone(core.WithNewRegionID(101))
+	outside := parent.Clone(core.WithNewRegionID(102), core.WithIncVersion(), core.WithEndKey(groupRange.StartKey))
+	streams := cluster.GetCoordinator().GetHeartbeatStreams()
+	for _, tc := range []struct {
+		name   string
+		child  *core.RegionInfo
+		reason pdpb.SplitReason
+		denied bool
+	}{
+		{"size", inside, pdpb.SplitReason_SIZE, true},
+		{"load", inside, pdpb.SplitReason_LOAD, true},
+		{"admin", inside, pdpb.SplitReason_ADMIN, false},
+		{"outside", outside, pdpb.SplitReason_SIZE, false},
+		{"retained ID size", retained, pdpb.SplitReason_SIZE, true},
+		{"retained ID load", retained, pdpb.SplitReason_LOAD, true},
+		{"retained ID admin", retained, pdpb.SplitReason_ADMIN, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			re := require.New(t)
+			if tc.child.GetID() == parent.GetID() {
+				re.Same(parent, cluster.GetRegion(tc.child.GetID()))
+			} else {
+				re.Nil(cluster.GetRegion(tc.child.GetID()))
+			}
+			resp, err := svc.AskBatchSplit(t.Context(), &schedulingpb.AskBatchSplitRequest{
+				Region: tc.child.GetMeta(), SplitCount: 1, Reason: tc.reason,
+			})
+			re.NoError(err)
+			if tc.denied {
+				re.Equal(schedulingpb.ErrorType_UNKNOWN, resp.GetHeader().GetError().GetType())
+				re.Contains(resp.GetHeader().GetError().GetMessage(), "cannot split affinity region")
+				re.Empty(resp.GetIds())
+			} else {
+				re.Nil(resp.GetHeader().GetError())
+				re.Len(resp.GetIds(), 1)
+			}
+			re.Zero(streams.MsgLength())
+			re.Zero(manager.GetAffinityGroupState("g1").RegionCount)
+		})
+	}
+}
+
 func TestRegionHeartbeatRecoversAffinitySplitAfterSchedulingResumes(t *testing.T) {
 	re := require.New(t)
 	svc, cluster, _ := newTestSchedulingServiceForSplit(t, false)

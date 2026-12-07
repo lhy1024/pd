@@ -174,6 +174,10 @@ func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarge
 		m.RUnlock()
 	}
 
+	// Compare policies in canonical form while keeping the persisted policy spelling
+	// for writes and API responses.
+	expected := target.Expected
+	expected.BalancePolicy = normalizeBalancePolicy(expected.BalancePolicy)
 	var stored *Group
 	var outcome targetWriteOutcome
 	err := m.storage.RunInTxn(ctx, func(txn kv.Txn) error {
@@ -193,11 +197,14 @@ func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarge
 		group.VoterStoreIDs = sortedStoreIDs(group.VoterStoreIDs)
 		stored = group
 		result := target.result()
+		persisted := *group
+		persisted.BalancePolicy = normalizeBalancePolicy(group.BalancePolicy)
+		result.BalancePolicy = expected.BalancePolicy
 		switch {
-		case revisionMatches && sameStoredGroup(group, result):
+		case revisionMatches && sameStoredGroup(&persisted, result):
 			outcome.written = true
 			outcome.confirmedRevision = revision
-		case revisionMatches && sameStoredGroup(group, &target.Expected):
+		case revisionMatches && sameStoredGroup(&persisted, &expected):
 			m.RLock()
 			current := m.groups[group.ID]
 			if (current != nil && current.rangeConflict) ||
@@ -236,33 +243,39 @@ func (m *Manager) updateGroupTargetLocked(ctx context.Context, target GroupTarge
 	if err != nil {
 		return targetWriteOutcome{}, err
 	}
-	if stored != nil {
-		m.Lock()
-		if group, ok := m.groups[stored.ID]; ok {
-			changed := m.syncGroupTargetLocked(group, stored)
-			group = m.groups[stored.ID]
-			if outcome.written && group == initialGroup &&
-				m.checkHasUnavailableStoreLocked(group.LeaderStoreID, group.VoterStoreIDs) == nil {
-				switch {
-				case changed && !m.storeConditionsKnown && confirmBeforeScan:
-					// Publish availability for the new Classic target with its affinity version.
+	m.publishTargetWriteLocked(stored, outcome, initialGroup, initialVer, confirmBeforeScan)
+	return outcome, nil
+}
+
+// publishTargetWriteLocked requires metaMutex.
+func (m *Manager) publishTargetWriteLocked(stored *Group, outcome targetWriteOutcome, initialGroup *runtimeGroupInfo, initialVer uint64, confirmBeforeScan bool) {
+	if stored == nil {
+		return
+	}
+	m.Lock()
+	if group, ok := m.groups[stored.ID]; ok {
+		changed := m.syncGroupTargetLocked(group, stored)
+		group = m.groups[stored.ID]
+		if outcome.written && group == initialGroup &&
+			m.checkHasUnavailableStoreLocked(group.LeaderStoreID, group.VoterStoreIDs) == nil {
+			switch {
+			case changed && !m.storeConditionsKnown && confirmBeforeScan:
+				// Publish availability for the new Classic target with its affinity version.
+				group.SetAvailability(groupAvailable)
+			case !changed && !group.IsAvailable() && group.AffinityVer == initialVer:
+				prevAvail, prevDeadline := group.GetAvailability(), group.degradedExpiredAt
+				if m.storeConditionsKnown {
+					m.setTargetAvailabilityLocked(group)
+				} else if confirmBeforeScan {
 					group.SetAvailability(groupAvailable)
-				case !changed && !group.IsAvailable() && group.AffinityVer == initialVer:
-					prevAvail, prevDeadline := group.GetAvailability(), group.degradedExpiredAt
-					if m.storeConditionsKnown {
-						m.setTargetAvailabilityLocked(group)
-					} else if confirmBeforeScan {
-						group.SetAvailability(groupAvailable)
-					}
-					if group.GetAvailability() != prevAvail || group.degradedExpiredAt != prevDeadline {
-						m.resetCountLocked(group)
-					}
+				}
+				if group.GetAvailability() != prevAvail || group.degradedExpiredAt != prevDeadline {
+					m.resetCountLocked(group)
 				}
 			}
 		}
-		m.Unlock()
 	}
-	return outcome, nil
+	m.Unlock()
 }
 
 func (t GroupTarget) result() *Group {
@@ -276,23 +289,13 @@ func (t GroupTarget) result() *Group {
 // existing second-resolution creation timestamp cannot distinguish same-ID
 // recreations within one second.
 func sameStoredGroup(a, b *Group) bool {
-	return sameGroupTarget(a, b) && sameBalancePolicy(a.BalancePolicy, b.BalancePolicy)
+	return sameGroupTarget(a, b) && a.BalancePolicy == b.BalancePolicy
 }
 
 func sameGroupTarget(a, b *Group) bool {
 	return a.ID == b.ID && a.CreateTimestamp == b.CreateTimestamp &&
 		a.LeaderStoreID == b.LeaderStoreID &&
 		slices.Equal(sortedStoreIDs(a.VoterStoreIDs), sortedStoreIDs(b.VoterStoreIDs))
-}
-
-func sameBalancePolicy(a, b BalancePolicy) bool {
-	if a == "" {
-		a = BalancePolicyAuto
-	}
-	if b == "" {
-		b = BalancePolicyAuto
-	}
-	return a == b
 }
 
 func sortedStoreIDs(ids []uint64) []uint64 {

@@ -16,17 +16,11 @@ package affinity
 
 import (
 	"context"
-	"errors"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
-	"go.uber.org/zap"
-
-	"github.com/pingcap/log"
-
-	"github.com/tikv/pd/pkg/errs"
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 )
 
@@ -41,6 +35,13 @@ const (
 	// only confirm it. An expired group takes a new target by first-win.
 	BalancePolicyFixed BalancePolicy = "fixed"
 )
+
+func normalizeBalancePolicy(policy BalancePolicy) BalancePolicy {
+	if policy == "" {
+		return BalancePolicyAuto
+	}
+	return policy
+}
 
 // IsFixed reports whether a group with policy p keeps its target. An empty
 // policy means auto. Any other value, such as one that a newer version writes,
@@ -288,13 +289,6 @@ func (m *Manager) CommitBalanceTargets(ctx context.Context, snapshot *BalanceSna
 		result, err := m.writeBalanceTargets(ctx, snapshot, chunk)
 		written = append(written, result.WrittenGroupIDs...)
 		if err != nil {
-			if ctx.Err() == nil && !errors.Is(err, ErrTargetWriterNotReady) {
-				if unconfirmed := len(chunk) - len(result.WrittenGroupIDs); unconfirmed > 0 {
-					targetWriteFailureCounter.Add(float64(unconfirmed))
-				}
-				log.Warn("failed to write affinity group targets",
-					zap.Int("target-count", len(chunk)), zap.Int("written-count", len(result.WrittenGroupIDs)), errs.ZapError(err))
-			}
 			return written, err
 		}
 	}
@@ -324,11 +318,5 @@ func (m *Manager) writeBalanceTargets(ctx context.Context, snapshot *BalanceSnap
 		return GroupTargetsResponse{}, nil
 	}
 
-	result, err := m.targetWriter.WriteGroupTargets(ctx, current)
-	m.metaMutex.Lock()
-	defer m.metaMutex.Unlock()
-	m.Lock()
-	defer m.Unlock()
-	m.finishTargetProposals(batch, result, err, time.Now())
-	return result, err
+	return m.writeTargetProposals(ctx, batch, current, len(targets), false)
 }

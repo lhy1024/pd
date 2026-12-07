@@ -92,17 +92,15 @@ func (w *Watcher) initializeGroupWatcher(ctx context.Context) error {
 		strings.TrimSuffix(keypath.AffinityGroupsPrefix(), "/"),
 		func([]*clientv3.Event) error { return nil },
 		w.applyGroupPut, w.applyGroupDelete,
-		w.reconcileRangeConflicts,
+		func([]*clientv3.Event) error {
+			w.affinityManager.ReconcileRangeConflicts()
+			return nil
+		},
 		true, /* withPrefix */
 	)
 	w.groupWatcher.SetReconcileDeletedKeys()
 	w.groupWatcher.StartWatchLoop()
 	return w.groupWatcher.WaitLoad()
-}
-
-func (w *Watcher) reconcileRangeConflicts([]*clientv3.Event) error {
-	w.affinityManager.ReconcileRangeConflicts()
-	return nil
 }
 
 // Close closes the watcher.
