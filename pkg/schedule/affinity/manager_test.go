@@ -648,10 +648,30 @@ func TestRegionCacheLifecycle(t *testing.T) {
 				}
 				test.Zero(test.GetAffinityGroupState("g").RegionCount)
 			case "store down":
+				globalCount := func() int {
+					test.RLock()
+					defer test.RUnlock()
+					return test.affinityRegionCount
+				}
+				test.Equal(len(regions), globalCount())
 				stores := test.storeSetInformer.(*core.StoresInfo)
-				stores.PutStore(stores.GetStore(2).Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour))))
+				store := stores.GetStore(2)
+				stores.PutStore(store.Clone(core.SetLastHeartbeatTS(time.Now().Add(-2 * time.Hour))))
 				test.checkGroupsAvailability()
 				test.False(test.GetAffinityGroupState("g").AffinitySchedulingAllowed)
+				test.Zero(test.GetAffinityGroupState("g").AffinityRegionCount)
+				test.Zero(globalCount())
+
+				stores.PutStore(store.Clone(core.SetLastHeartbeatTS(time.Now())))
+				test.checkGroupsAvailability()
+				test.ObserveAvailableRegion(regions[0], test.GetAffinityGroupState("g"))
+				test.True(test.GetAffinityGroupState("g").AffinitySchedulingAllowed)
+				for _, region := range regions {
+					_, aligned := test.GetAndCacheRegionAffinityGroupState(region)
+					test.True(aligned)
+				}
+				test.Equal(len(regions), globalCount())
+				return
 			}
 			test.Zero(test.GetAffinityGroupState("g").AffinityRegionCount)
 		})

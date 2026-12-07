@@ -128,6 +128,7 @@ func requireAffinityMove(t *testing.T, ops []*operator.Operator) *operator.Opera
 	require.Len(t, ops, 1)
 	require.NotNil(t, ops[0])
 	require.Equal(t, "affinity-move-region", ops[0].Desc())
+	require.Equal(t, operator.OpAffinity, ops[0].SchedulerKind())
 	require.Zero(t, ops[0].Kind()&operator.OpSplit)
 	return ops[0]
 }
