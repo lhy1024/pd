@@ -1213,6 +1213,64 @@ func TestRemoteTargetWatchAndReplyOrdering(t *testing.T) {
 			})
 		}
 	}
+
+	t.Run("balance/unchanged revision without watch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			test := newTargetTest(t)
+			const id = balanceTestGroupID
+			const revision int64 = 10
+			initial := Group{ID: id, CreateTimestamp: 1, LeaderStoreID: 1, VoterStoreIDs: []uint64{1, 2, 3}}
+			test.SyncGroupFromEtcdWithRevision(&initial, revision)
+			test.checkGroupsAvailability()
+			test.True(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
+
+			changed := initial
+			changed.LeaderStoreID = 2
+			test.useWriter(func(_ context.Context, targets []GroupTarget) (GroupTargetsResponse, error) {
+				test.Len(targets, 1)
+				test.Equal(revision, targets[0].ExpectedModRevision)
+				test.False(test.GetAffinityGroupState(id).AffinitySchedulingAllowed)
+				if len(test.calls) == 1 {
+					test.Equal(&initial, targets[0].result())
+					return GroupTargetsResponse{
+						WrittenGroupIDs: []string{id}, WrittenRevisions: map[string]int64{id: revision},
+					}, nil
+				}
+				test.Equal(&changed, targets[0].result())
+				return GroupTargetsResponse{
+					WrittenGroupIDs: []string{id}, WrittenRevisions: map[string]int64{id: revision + 1},
+				}, nil
+			})
+
+			written, err := test.CommitBalanceTargets(t.Context(), test.balanceSnapshot(), []*Group{&initial})
+			test.NoError(err)
+			test.Equal([]string{id}, written)
+			test.Len(test.calls, 1)
+			state := test.GetAffinityGroupState(id)
+			test.Equal(initial, state.Group)
+			test.Equal(revision, state.modRevision)
+			test.RLock()
+			awaiting := test.groups[id].awaitingTarget
+			test.RUnlock()
+			test.Nil(awaiting)
+			test.True(state.AffinitySchedulingAllowed)
+
+			written, err = test.CommitBalanceTargets(t.Context(), test.balanceSnapshot(), []*Group{&changed})
+			test.NoError(err)
+			test.Equal([]string{id}, written)
+			test.Len(test.calls, 2)
+			state = test.GetAffinityGroupState(id)
+			test.Equal(initial, state.Group)
+			test.Equal(revision, state.modRevision)
+			test.False(state.AffinitySchedulingAllowed)
+
+			test.SyncGroupFromEtcdWithRevision(&changed, revision+1)
+			state = test.GetAffinityGroupState(id)
+			test.Equal(changed, state.Group)
+			test.Equal(revision+1, state.modRevision)
+			test.True(state.AffinitySchedulingAllowed)
+		})
+	})
 }
 
 func TestFirstWinConfirmationWaitsForReconciliation(t *testing.T) {
