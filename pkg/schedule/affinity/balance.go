@@ -19,7 +19,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/tikv/pd/pkg/utils/etcdutil"
 )
@@ -300,13 +299,11 @@ func (m *Manager) writeBalanceTargets(ctx context.Context, snapshot *BalanceSnap
 	current := make([]GroupTarget, 0, len(targets))
 	m.metaMutex.Lock()
 	m.Lock()
-	now := time.Now()
 	for _, target := range targets {
 		state := snapshot.Group(target.Expected.ID)
 		obs := observedTarget{target: target, groupInfoPtr: state.groupInfoPtr, affinityVer: state.affinityVer}
 		group := m.groups[target.Expected.ID]
-		if !obs.matches(group) || group.lastSentPolicyMismatch ||
-			(group.awaitingTarget != nil && (group.awaitingTarget.state != targetRetryable || now.Before(group.targetSendAfter))) {
+		if !obs.matches(group) || group.lastSentPolicyMismatch || group.awaitingTarget != nil {
 			continue
 		}
 		batch = append(batch, startTargetProposal(obs))

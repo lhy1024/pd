@@ -663,7 +663,7 @@ func (m *Manager) updateGroupPeers(reqCtx context.Context, groupID string, obser
 			}
 			m.RLock()
 			current := m.groups[groupID]
-			if !observation.matches(current) {
+			if !observation.matches(current) || (current.IsAvailable() && current.hasTarget()) {
 				m.RUnlock()
 				return m.GetAffinityGroupState(groupID), nil
 			}
@@ -1063,7 +1063,6 @@ func applyRemoveOps(currentRanges GroupKeyRanges, removes GroupKeyRanges) (Group
 	}, nil
 }
 
-// parseKeyRangesFromData parses key ranges from []*labeler.KeyRangeRule format (from label rule).
 // extractKeyRangesFromLabelRule extracts key ranges from a label rule data.
 // This function expects the rule to have already been processed by checkAndAdjust(),
 // which guarantees that rule.Data is of type []*labeler.KeyRangeRule.

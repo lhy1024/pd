@@ -76,7 +76,7 @@ type Manager struct {
 	// targetWriter writes the targets this Manager decides when it does not own the storage,
 	// as in the scheduling service. When it is nil, the Manager writes its own storage.
 	targetWriter TargetWriter
-	// metaMutex protects the queue and backoff for background first-win requests.
+	// metaMutex protects the queue and backoff for background target requests.
 	pendingTargets     map[string][]observedTarget // FIFO candidates by group ID
 	pendingTargetIDs   []string
 	targetDrainRunning bool
@@ -630,9 +630,8 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 			// A newer write can restore a healthy target after the group has expired.
 			m.setTargetAvailabilityLocked(existingGroup)
 			m.resetCountLocked(existingGroup)
-		} else if !changed && wasAwaiting && !existingGroup.IsAvailable() && !existingGroup.IsExpired() && m.storeConditionsKnown && m.allVotersExist(existingGroup.VoterStoreIDs) &&
-			calcGroupAvailability(m.unavailableStores, existingGroup.LeaderStoreID, existingGroup.VoterStoreIDs) == groupAvailable {
-			m.updateGroupAvailabilityLocked(existingGroup.ID, groupAvailable)
+		} else if !changed && wasAwaiting {
+			m.restoreDegradedTargetLocked(existingGroup)
 		}
 	}
 	if modRevision > 0 {
@@ -648,6 +647,30 @@ func (m *Manager) SyncGroupFromEtcdWithRevision(group *Group, modRevision int64)
 			m.setGroupRangeCountLocked(group.ID, len(ranges.KeyRanges))
 			delete(m.labelRuleBuffer, group.ID)
 		}
+	}
+}
+
+// confirmUnchangedTargetLocked reconciles an accepted target that produces no watch event.
+// The caller holds the manager write lock.
+func (m *Manager) confirmUnchangedTargetLocked(group *runtimeGroupInfo) {
+	group.awaitingTarget = nil
+	if group.IsExpired() {
+		if m.storeConditionsKnown && m.allVotersExist(group.VoterStoreIDs) &&
+			calcGroupAvailability(m.unavailableStores, group.LeaderStoreID, group.VoterStoreIDs) == groupAvailable {
+			m.setTargetAvailabilityLocked(group)
+			m.resetCountLocked(group)
+		}
+	} else {
+		m.restoreDegradedTargetLocked(group)
+	}
+}
+
+// restoreDegradedTargetLocked applies recovery that a store scan deferred
+// while a target proposal was pending. The caller holds the manager write lock.
+func (m *Manager) restoreDegradedTargetLocked(group *runtimeGroupInfo) {
+	if group.GetAvailability() == groupDegraded && m.storeConditionsKnown && m.allVotersExist(group.VoterStoreIDs) &&
+		calcGroupAvailability(m.unavailableStores, group.LeaderStoreID, group.VoterStoreIDs) == groupAvailable {
+		m.updateGroupAvailabilityLocked(group.ID, groupAvailable)
 	}
 }
 

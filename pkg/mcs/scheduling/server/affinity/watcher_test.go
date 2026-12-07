@@ -549,12 +549,6 @@ func (s *compactionWatchStream) RecvMsg(msg any) error {
 	}
 }
 
-func setupWatcherTargetTest(t *testing.T, opts ...etcdutil.CreateEtcdClientOpt) (context.Context, *clientv3.Client, func(kv.Base) *affinity.Manager) {
-	ctx, client, _ := prepare(t, opts...)
-	enableFastWatcherTargetScan(t)
-	return ctx, client, func(base kv.Base) *affinity.Manager { return newWatcherTargetManager(t, ctx, base) }
-}
-
 func enableFastWatcherTargetScan(t *testing.T) {
 	t.Helper()
 	const checkInterval = "github.com/tikv/pd/pkg/schedule/affinity/changeAvailabilityCheckInterval"
@@ -562,7 +556,7 @@ func enableFastWatcherTargetScan(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, failpoint.Disable(checkInterval)) })
 }
 
-func newWatcherTargetManager(t *testing.T, ctx context.Context, base kv.Base) *affinity.Manager {
+func newWatcherTargetManager(t *testing.T, ctx context.Context, base kv.Base) (*affinity.Manager, *core.StoresInfo) {
 	t.Helper()
 	re := require.New(t)
 	stores := core.NewStoresInfo()
@@ -574,7 +568,7 @@ func newWatcherTargetManager(t *testing.T, ctx context.Context, base kv.Base) *a
 	re.NoError(err)
 	manager, err := affinity.NewManager(ctx, store, stores, mockconfig.NewTestOptions(), labels)
 	re.NoError(err)
-	return manager
+	return manager, stores
 }
 
 func mustGetGroupKV(ctx context.Context, re *require.Assertions, client *clientv3.Client, id string) *mvccpb.KeyValue {
@@ -586,15 +580,16 @@ func mustGetGroupKV(ctx context.Context, re *require.Assertions, client *clientv
 
 func TestAffinityWatcherAppliesDeleteAndRecreateDespiteStaleTarget(t *testing.T) {
 	re := require.New(t)
-	ctx, client, newManager := setupWatcherTargetTest(t)
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, client, _ := prepare(t)
+	enableFastWatcherTargetScan(t)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
 	group := makeTestGroup("confirmed", 1, []uint64{1, 2, 3})
 	key := keypath.AffinityGroupPath(group.ID)
 	re.NoError(putGroup(ctx, client, group))
 	first := mustGetGroupKV(ctx, re, client, group.ID)
-	mcs := newManager(kv.NewMemoryKV())
+	mcs, stores := newWatcherTargetManager(t, ctx, kv.NewMemoryKV())
 	watcher := &Watcher{affinityManager: mcs}
 	re.NoError(watcher.applyGroupPut(first))
 	testutil.Eventually(re, func() bool { return mcs.GetAffinityGroupState(group.ID).AffinitySchedulingAllowed })
@@ -609,7 +604,7 @@ func TestAffinityWatcherAppliesDeleteAndRecreateDespiteStaleTarget(t *testing.T)
 	group.LeaderStoreID = 2
 	re.NoError(putGroup(ctx, client, group))
 	stored := mustGetGroupKV(ctx, re, client, group.ID)
-	pd := newManager(kv.NewEtcdKVBase(client))
+	pd, _ := newWatcherTargetManager(t, ctx, kv.NewEtcdKVBase(client))
 
 	response := make(chan affinity.GroupTargetsResponse, 1)
 	mcs.SetTargetWriter(targetWriterFunc(func(ctx context.Context, targets []affinity.GroupTarget) (affinity.GroupTargetsResponse, error) {
@@ -650,6 +645,10 @@ func TestAffinityWatcherAppliesDeleteAndRecreateDespiteStaleTarget(t *testing.T)
 					re.Nil(state)
 				case 2:
 					re.Equal(*group, state.Group)
+					// The recreated group can wait for a second availability tick.
+					for _, store := range stores.GetStores() {
+						stores.PutStore(store, core.SetLastHeartbeatTS(time.Now()))
+					}
 					testutil.Eventually(re, func() bool {
 						return mcs.GetAffinityGroupState(group.ID).AffinitySchedulingAllowed
 					})
