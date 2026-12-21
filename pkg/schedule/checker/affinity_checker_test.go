@@ -615,6 +615,7 @@ func TestAffinityMergeCheck(t *testing.T) {
 				require.NoError(t, failpoint.Enable(modeFlag, mode.value))
 				t.Cleanup(func() { require.NoError(t, failpoint.Disable(modeFlag)) })
 				require.Equal(t, mode.name == "nextgen", kerneltype.IsNextGen())
+				checkAffinityMergeKeyspaceMetadata(t)
 			})
 		}
 	})
@@ -1400,7 +1401,7 @@ func (c *affinityBoundaryCluster) GetKeyspaceBoundaryIDs(_, txn *keyspace.IDRang
 	return nil, nil, true
 }
 
-func TestAffinityMergeRespectsKeyspaceMetadata(t *testing.T) {
+func checkAffinityMergeKeyspaceMetadata(t *testing.T) {
 	re := require.New(t)
 	opt := newAffinityTestOptions()
 	opt.SetMaxAffinityMergeRegionSize(20)
